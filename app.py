@@ -889,6 +889,28 @@ def parse_numeric(val):
     except ValueError:
         return None
 
+def valor_duracion_av(val):
+    """Duración de Radio/TV: se respeta el valor de entrada (hh:mm:ss, segundos, etc.)."""
+    if isinstance(val, dict):
+        val = val.get("value")
+    if val is None:
+        return None
+    if isinstance(val, float) and np.isnan(val):
+        return None
+    if isinstance(val, (datetime.time, datetime.timedelta)):
+        return val
+    if isinstance(val, datetime.datetime):
+        return val.time()
+    if isinstance(val, (int, float)):
+        return parse_numeric(val)
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "nat"):
+        return None
+    if ":" in s:
+        return s
+    num = parse_numeric(s)
+    return num if num is not None else s
+
 def texto_para_embedding(titulo, resumen, max_len=1800):
     t = str(titulo or "").strip()
     r = str(resumen or "").strip()
@@ -2493,8 +2515,10 @@ def read_and_normalize_dossier(sheet, region_map, internet_map):
     df['Dimensión'] = df.get(dim_col, pd.Series(dtype=str))
     df['Duración - Nro. Caracteres'] = df.get('Duración - Nro. Caracteres', pd.Series(dtype=str))
 
+    # Radio/Televisión: la Duración del xlsx de entrada se conserva tal cual en la salida
+    df['Dimensión'] = df['Dimensión'].astype(object)
+    df['Duración - Nro. Caracteres'] = df['Duración - Nro. Caracteres'].astype(object)
     df.loc[is_av, 'Dimensión'] = df.loc[is_av, 'Duración - Nro. Caracteres']
-    df.loc[is_av, 'Duración - Nro. Caracteres'] = 0
 
     cpe_av = df.get('CPE', pd.Series([np.nan] * len(df)))
     cpe_grafica = df.get('Valor de Nota', pd.Series([np.nan] * len(df)))
@@ -2606,6 +2630,8 @@ def generate_output_excel(rows, km):
                     cv = val
                 else:
                     cv = str(val) if val is not None else None
+            elif h in ("Duración - Nro. Caracteres", "Dimensión") and str(row.get("Tipo de Medio", "")).strip() in ("Radio", "Televisión"):
+                cv = valor_duracion_av(val)
             elif h in NUM:
                 cv = parse_numeric(val)
             elif isinstance(val, dict) and "url" in val:
@@ -2638,6 +2664,8 @@ def generate_output_excel(rows, km):
             cell = ws.cell(row=current_row, column=col_idx)
             if isinstance(cell.value, (int, float)):
                 cell.number_format = '#,##0'
+            elif isinstance(cell.value, (datetime.time, datetime.timedelta)):
+                cell.number_format = 'hh:mm:ss'
 
         cpe_idx = col_idx_map["CPE"]
         cpe_cell = ws.cell(row=current_row, column=cpe_idx)
