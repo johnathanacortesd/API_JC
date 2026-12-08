@@ -31,6 +31,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 import html
 from pathlib import Path
+import subtemas_cerrados as subc
 
 # ── Errores reintentables de OpenAI (openai==0.28) ───────────────────────────
 # Distinguir un fallo de red de una respuesta vacía evita que un 429 se
@@ -5248,7 +5249,57 @@ def render_quick_tab():
 # ======================================
 # EXCEL PERSONALIZADO (Mantiene formato original + 3 columnas al final)
 # ======================================
-async def run_custom_excel_async(file_bytes, tc, sc, bn, al, mode="API de OpenAI", tpkl=None, epkl=None):
+async def clasificar_subtemas_cerrados(textos, categorias, bn, al, pb=None, grupos=None):
+    """Asigna a cada texto UNA categoría de la lista cerrada del usuario.
+
+    Los textos idénticos se clasifican una sola vez y, si llegan grupos de
+    noticia (republicaciones del mismo hecho), todo el grupo queda con la
+    categoría mayoritaria para que una misma noticia no cambie de subtema.
+    """
+    ctx = _contexto_motor()
+    respaldo = subc.categoria_respaldo(categorias)
+    unicos, mapa = subc.deduplicar_textos(textos)
+    total = max(len(unicos), 1)
+    hechos = 0
+
+    async def _uno(texto):
+        nonlocal hechos
+        cat = None
+        if texto.strip():
+            for _ in range(2):  # un reintento si la respuesta no es una categoría válida
+                datos = await chat_json_async(
+                    subc.SISTEMA_SUBTEMA_CERRADO,
+                    subc.prompt_subtema_cerrado(texto, categorias, bn, al),
+                    ctx, max_tokens=20,
+                )
+                cat = subc.interpretar_respuesta(datos, categorias)
+                if cat is not None:
+                    break
+        hechos += 1
+        if pb is not None and (hechos % 5 == 0 or hechos == total):
+            try:
+                pb.progress(hechos / total, text=f"Subtemas: {hechos}/{total}")
+            except Exception:
+                pass
+        return cat
+
+    res_unicos = await _mapear([_uno(t) for t in unicos], CONCURRENT_REQUESTS)
+    subtemas, secciones = [], []
+    for j in mapa:
+        c = res_unicos[j]
+        subtemas.append(c.nombre if c else respaldo)
+        secciones.append(c.seccion if c else next(
+            (x.seccion for x in categorias if x.nombre == respaldo), subc.SIN_CLASIFICAR))
+    if grupos is not None:
+        pares = subc.armonizar_por_grupo(list(zip(subtemas, secciones)), list(grupos))
+        subtemas = [p[0] for p in pares]
+        secciones = [p[1] for p in pares]
+    no_validas = sum(1 for c in res_unicos if c is None)
+    return subtemas, secciones, no_validas
+
+
+async def run_custom_excel_async(file_bytes, columnas, bn, al, mode="API de OpenAI",
+                                 tpkl=None, epkl=None, categorias=None):
     st.session_state.update({'tokens_input': 0, 'tokens_output': 0, 'tokens_embedding': 0})
     for _k in ('telemetria_motor', 'avisos_motor', 'grupos_motor',
                'embeddings_fallidos', 'embeddings_lotes_fallidos', 'embeddings_errores'):
@@ -5264,39 +5315,81 @@ async def run_custom_excel_async(file_bytes, tc, sc, bn, al, mode="API de OpenAI
     # Cargar DataFrame solo para extraer textos e índices
     buf_in.seek(0)
     df = pd.read_excel(buf_in)
+    df.columns = [str(c) for c in df.columns]
 
-    df['_txt'] = df.apply(
-        lambda r: texto_para_embedding(str(r.get(tc, "")), str(r.get(sc, ""))),
-        axis=1
-    )
+    # Columnas a analizar: la primera hace de título y el resto de cuerpo.
+    columnas = [c for c in (columnas or []) if c in df.columns] or [df.columns[0]]
+    tc = columnas[0]
+    titulos   = df[tc].fillna('').astype(str).tolist()
+    resumenes = [
+        subc.texto_de_columnas(r, columnas[1:]) if len(columnas) > 1 else ""
+        for r in df.to_dict('records')
+    ]
+    df['_txt'] = [texto_para_embedding(t, r) for t, r in zip(titulos, resumenes)]
+    textos_llm = [subc.texto_de_columnas(r, columnas) for r in df.to_dict('records')]
 
     with st.status("Paso 1 · Generando Embeddings...", expanded=True) as s:
         _ = get_embeddings_batch(df['_txt'].tolist())
         s.update(label=f"✓ Embeddings listos · {get_embedding_cache().stats()}", state="complete")
 
+    usar_api = "API" in mode or "Híbrido" in mode
     usar_motor = (
         motor_precision_activo()
         and not tpkl and not epkl
         and "Solo Modelos PKL" not in mode
-        and ("API" in mode or "Híbrido" in mode)
+        and usar_api
     )
 
-    if usar_motor:
+    if categorias:
+        # --- Lista cerrada: el subtema sale SOLO de las categorías del usuario ---
+        grupos = None
+        with st.status("Paso 2 · Evaluando Tono (Reputación)...", expanded=True) as s:
+            pb = st.progress(0)
+            if tpkl:
+                res = analizar_tono_con_pkl(df["_txt"].tolist(), tpkl)
+                if res is None: st.stop()
+                tonos = [r["tono"] for r in res]
+            elif usar_motor:
+                resultado = await analizar_con_motor(
+                    titulos, resumenes, bn, al, pb,
+                    calcular_tono=True, calcular_subtemas=False, calcular_temas=False,
+                )
+                tonos  = resultado.tonos
+                grupos = resultado.id_asunto
+            elif usar_api:
+                res = await ClasificadorTono(bn, al).procesar_lote_async(
+                    df["_txt"], pb, pd.Series(resumenes), pd.Series(titulos)
+                )
+                tonos = [r["tono"] for r in res]
+            else:
+                tonos = ["N/A"] * len(df)
+            df['Tono IA'] = tonos
+            s.update(label="✓ Tono IA evaluado", state="complete")
+
+        with st.status(f"Paso 3 · Asignando subtemas de tu lista ({len(categorias)})...", expanded=True) as s:
+            pb = st.progress(0)
+            subtemas, secciones, no_validas = await clasificar_subtemas_cerrados(
+                textos_llm, categorias, bn, al, pb, grupos=grupos
+            )
+            df['Subtema'] = subtemas
+            df['Tema']    = secciones
+            aviso = f" · {no_validas} sin respuesta válida → respaldo" if no_validas else ""
+            s.update(label=f"✓ Subtemas asignados desde tu lista{aviso}", state="complete")
+
+    elif usar_motor:
         with st.status("Paso 2 · Análisis de precisión (tono, subtema y tema)...", expanded=True) as s:
             pb = st.progress(0)
             resultado = await analizar_con_motor(
-                df[tc].fillna('').astype(str).tolist(),
-                df[sc].fillna('').astype(str).tolist(),
+                titulos, resumenes,
                 bn, al, pb, num_temas_max=15
             )
-            tonos    = resultado.tonos
-            subtemas = resultado.subtemas
-            temas    = resultado.temas
-            df['Tono IA'] = tonos
-            df['Subtema'] = subtemas
-            df['Tema']    = temas
+            df['Tono IA'] = resultado.tonos
+            df['Subtema'] = resultado.subtemas
+            df['Tema']    = resultado.temas
             s.update(label="✓ Tono, subtema y tema coherentes", state="complete")
     else:
+        sc_series = pd.Series(resumenes)
+        tc_series = pd.Series(titulos)
         # --- PASO 2: TONO ---
         with st.status("Paso 2 · Evaluando Tono (Reputación)...", expanded=True) as s:
             pb = st.progress(0)
@@ -5305,9 +5398,9 @@ async def run_custom_excel_async(file_bytes, tc, sc, bn, al, mode="API de OpenAI
                 res = analizar_tono_con_pkl(df["_txt"].tolist(), tpkl)
                 if res is None: st.stop()
                 tonos = [r["tono"] for r in res]
-            elif "API" in mode or "Híbrido" in mode:
+            elif usar_api:
                 res = await ClasificadorTono(bn, al).procesar_lote_async(
-                    df["_txt"], pb, df[sc].fillna(''), df[tc].fillna('')
+                    df["_txt"], pb, sc_series, tc_series
                 )
                 tonos = [r["tono"] for r in res]
             else:
@@ -5324,7 +5417,7 @@ async def run_custom_excel_async(file_bytes, tc, sc, bn, al, mode="API de OpenAI
                 subtemas = ["N/A"] * len(df)
             else:
                 subtemas = ClasificadorSubtema(bn, al).procesar_lote(
-                    df["_txt"], pb, df[sc].fillna(''), df[tc].fillna('')
+                    df["_txt"], pb, sc_series, tc_series
                 )
 
             # Temas
@@ -5378,7 +5471,9 @@ async def run_custom_excel_async(file_bytes, tc, sc, bn, al, mode="API de OpenAI
 
 def render_custom_excel_tab():
     st.markdown('<div class="sec-label">Análisis de Excel Personalizado</div>', unsafe_allow_html=True)
-    st.caption("Sube cualquier archivo Excel (.xlsx). Al finalizar se descargarán los mismos datos y formato original con 3 nuevas columnas añadidas al final: **Tono IA**, **Tema** y **Subtema**.")
+    st.caption("Sube cualquier archivo Excel (.xlsx), elige las columnas que quieres analizar y, si lo necesitas, "
+               "tu propia lista de subtemas. Al finalizar se descargarán los mismos datos y formato original con 3 "
+               "nuevas columnas añadidas al final: **Tono IA**, **Tema** y **Subtema**.")
 
     if 'custom_result_bytes' in st.session_state:
         st.markdown(
@@ -5407,7 +5502,7 @@ def render_custom_excel_tab():
         )
 
         if st.button("Nuevo análisis personalizado"):
-            for k in ('custom_result_bytes', 'custom_df', 'custom_filename', 'custom_cost', 'custom_time', 'custom_df_preview'):
+            for k in ('custom_result_bytes', 'custom_df', 'custom_filename', 'custom_cost', 'custom_time', 'custom_df_preview', 'custom_cols'):
                 if k in st.session_state:
                     del st.session_state[k]
             st.rerun()
@@ -5428,13 +5523,54 @@ def render_custom_excel_tab():
     else:
         st.success(f"📁 Archivo cargado: **{st.session_state.custom_filename}** ({len(st.session_state.custom_df)} filas)")
 
-        cols = st.session_state.custom_df.columns.tolist()
+        cols = [str(c) for c in st.session_state.custom_df.columns.tolist()]
+
+        # Fuera del formulario para que el editor de la lista aparezca/desaparezca al instante.
+        st.markdown('<div class="sec-label">Subtemas</div>', unsafe_allow_html=True)
+        modo_sub = st.radio(
+            "¿Cómo se generan los subtemas?",
+            ["Automáticos (la IA los crea)", "Solo mi lista de subtemas"],
+            index=0, horizontal=True, key="custom_modo_sub",
+        )
+        usar_lista = modo_sub.startswith("Solo")
+        categorias = []
+        if usar_lista:
+            if "custom_lista_sub" not in st.session_state:
+                st.session_state.custom_lista_sub = subc.SUBTEMAS_POR_DEFECTO
+            cb1, cb2 = st.columns([4, 1])
+            cb1.caption(
+                "Una categoría por línea: `• Nombre: descripción`. Una línea terminada en `:` sin viñeta "
+                "abre una sección (va a la columna **Tema**). Escribe *CATEGORÍA RESIDUAL* en la descripción "
+                "de la categoría de respaldo."
+            )
+            if cb2.button("Restaurar por defecto", key="custom_reset_sub"):
+                st.session_state.custom_lista_sub = subc.SUBTEMAS_POR_DEFECTO
+                st.rerun()
+            texto_lista = st.text_area("Lista de subtemas", key="custom_lista_sub", height=320)
+            categorias = subc.parse_lista_subtemas(texto_lista)
+            secs = Counter(c.seccion for c in categorias)
+            if categorias:
+                st.caption(
+                    f"**{len(categorias)}** subtemas · " + " · ".join(f"{k}: {v}" for k, v in secs.items())
+                    + f" · Respaldo: **{subc.categoria_respaldo(categorias)}**"
+                )
+            else:
+                st.warning("La lista está vacía.")
+
+        def _sugerir(patrones):
+            for c in cols:
+                if any(p in unidecode(c).lower() for p in patrones):
+                    return c
+            return None
+        sugeridas = [c for c in (_sugerir(["titulo", "title"]), _sugerir(["resumen", "aclaracion", "cuerpo", "texto", "contenido"])) if c]
+        sugeridas = list(dict.fromkeys(sugeridas)) or cols[:2]
 
         with st.form("custom_form"):
-            st.markdown('<div class="sec-label">Selección de Columnas</div>', unsafe_allow_html=True)
-            c_col1, c_col2 = st.columns(2)
-            tc = c_col1.selectbox("Columna que contiene el TÍTULO", cols, index=0)
-            sc = c_col2.selectbox("Columna que contiene el RESUMEN / CUERPO", cols, index=1 if len(cols) > 1 else 0)
+            st.markdown('<div class="sec-label">Columnas a analizar</div>', unsafe_allow_html=True)
+            columnas_sel = st.multiselect(
+                "Elige una o varias columnas (en orden: la primera se trata como título)",
+                cols, default=sugeridas, key="custom_cols",
+            )
 
             st.markdown('<div class="sec-label">Configuración del Análisis</div>', unsafe_allow_html=True)
             cl, cr = st.columns([3, 2])
@@ -5455,7 +5591,13 @@ def render_custom_excel_tab():
             epkl = p2.file_uploader("Modelo Temas (.pkl)", type=["pkl"], key="custom_epkl")
 
             if st.form_submit_button("▶ Iniciar análisis personalizado", use_container_width=True, type="primary"):
-                if not bn.strip():
+                if not columnas_sel:
+                    st.error("Elige al menos una columna a analizar.")
+                elif usar_lista and not categorias:
+                    st.error("Tu lista de subtemas está vacía.")
+                elif usar_lista and "Solo Modelos PKL" in mode:
+                    st.error("La lista de subtemas necesita la API: elige 'API de OpenAI' o 'Híbrido'.")
+                elif not bn.strip():
                     st.error("Ingresa el nombre de la marca principal.")
                 elif "Solo Modelos PKL" in mode and not (tpkl or epkl):
                     st.error("Seleccionaste 'Solo Modelos PKL', por favor adjunta al menos un archivo .pkl para continuar.")
@@ -5477,8 +5619,9 @@ def render_custom_excel_tab():
                         res_bytes, res_df, cost_str, time_str = asyncio.run(
                             run_custom_excel_async(
                                 st.session_state.custom_bytes,
-                                tc, sc, bn, al,
-                                mode=mode, tpkl=tpkl, epkl=epkl
+                                columnas_sel, bn, al,
+                                mode=mode, tpkl=tpkl, epkl=epkl,
+                                categorias=categorias if usar_lista else None,
                             )
                         )
 
@@ -5489,7 +5632,7 @@ def render_custom_excel_tab():
                         st.rerun()
 
         if st.button("Subir otro archivo Excel"):
-            for k in ('custom_df', 'custom_bytes', 'custom_filename', 'custom_result_bytes', 'custom_cost', 'custom_time', 'custom_df_preview'):
+            for k in ('custom_df', 'custom_bytes', 'custom_filename', 'custom_result_bytes', 'custom_cost', 'custom_time', 'custom_df_preview', 'custom_cols'):
                 if k in st.session_state:
                     del st.session_state[k]
             st.rerun()
